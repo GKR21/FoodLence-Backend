@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Create leakage-aware train/val/test splits grouped by source_id.
+"""Create deterministic source-aware splits from reviewed OCR annotations.
 
-Usage: python create_splits.py --input <csv> --output-dir <dir>
-Input CSV must have columns: sample_id, source_id, text, label, fl_class_id, entity_type, is_precautionary, annotation_status, annotator, notes, rationale
+Example:
+  python ml/data/create_splits.py --input ml/data/annotated/ocr_ingredients.csv \
+      --output-dir ml/data/splits --holdout-output ml/data/test/ocr_ingredients.csv
+
+Only reviewed rows with a nonempty label are eligible. Existing holdout data is
+backed up before it is replaced when --holdout-output is supplied.
 """
+from __future__ import annotations
 
 import argparse
 import csv
@@ -11,208 +16,252 @@ import hashlib
 import json
 import random
 import re
+import shutil
 import unicodedata
-from collections import defaultdict, Counter
+from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any
 
 RANDOM_SEED = 5104
-TRAIN_RATIO = 0.70
-VAL_RATIO = 0.15
-TEST_RATIO = 0.15
+SPLIT_RATIOS = {"train": 0.70, "val": 0.15, "test": 0.15}
+DEFAULT_BACKUP = Path("ml/data/archive/test_ocr_ingredients_synthetic_backup.csv")
+
 
 def normalize_for_leakage(text: str) -> str:
-    """NFKC + casefold + whitespace collapse for leakage detection."""
     text = unicodedata.normalize("NFKC", str(text or "")).casefold()
     return re.sub(r"\s+", " ", text).strip()
 
-def load_annotations(path: Path) -> list[dict]:
-    with open(path, 'r', encoding='utf-8-sig', newline='') as f:
-        return list(csv.DictReader(f))
 
-def write_csv(path: Path, rows: list[dict], fieldnames: list[str]) -> None:
+def read_csv(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        return list(reader.fieldnames or []), list(reader)
+
+
+def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'w', encoding='utf-8', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    with temp.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+    temp.replace(path)
 
-def main():
+
+def filter_reviewed(rows: list[dict[str, str]]) -> tuple[list[dict[str, str]], dict[str, int]]:
+    eligible: list[dict[str, str]] = []
+    exclusion_counts: Counter[str] = Counter()
+    for row in rows:
+        status = (row.get("annotation_status") or "").strip().casefold()
+        label = (row.get("label") or "").strip()
+        if status != "reviewed":
+            exclusion_counts[f"status_{status or 'missing'}"] += 1
+        elif not label:
+            exclusion_counts["reviewed_missing_label"] += 1
+        else:
+            eligible.append(row)
+    return eligible, dict(exclusion_counts)
+
+
+def _split_objective(
+    sizes: dict[str, int],
+    class_counts: dict[str, Counter[str]],
+    target_sizes: dict[str, float],
+    target_classes: dict[str, dict[str, float]],
+) -> float:
+    size_cost = sum(((sizes[s] - target_sizes[s]) / max(target_sizes[s], 1.0)) ** 2 for s in SPLIT_RATIOS)
+    label_cost = 0.0
+    for split in SPLIT_RATIOS:
+        for label, target in target_classes[split].items():
+            # Scale by the target count so rare classes contribute without
+            # allowing one impossible singleton to dominate all split sizes.
+            label_cost += ((class_counts[split][label] - target) ** 2) / max(target, 1.0)
+    return 2.0 * size_cost + label_cost / max(len(target_classes["train"]), 1)
+
+
+def stratified_group_split(rows: list[dict[str, str]], seed: int = RANDOM_SEED) -> dict[str, list[dict[str, str]]]:
+    """Greedy deterministic multi-label stratification with indivisible source groups."""
+    by_source: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in rows:
+        source_id = (row.get("source_id") or "").strip()
+        sample_id = (row.get("sample_id") or "").strip()
+        if not source_id or not sample_id:
+            raise ValueError("Eligible reviewed rows must have nonempty source_id and sample_id")
+        by_source[source_id].append(row)
+
+    sample_sources: dict[str, set[str]] = defaultdict(set)
+    for source_id, group_rows in by_source.items():
+        for row in group_rows:
+            sample_sources[row["sample_id"].strip()].add(source_id)
+    cross_source_samples = {sample: sources for sample, sources in sample_sources.items() if len(sources) > 1}
+    if cross_source_samples:
+        examples = list(cross_source_samples.items())[:5]
+        raise ValueError(f"sample_id maps to multiple source_id groups; refusing leakage: {examples}")
+
+    classes_by_group: dict[str, Counter[str]] = {
+        source: Counter(row["label"].strip() for row in group_rows)
+        for source, group_rows in by_source.items()
+    }
+    all_class_counts: Counter[str] = Counter()
+    for counts in classes_by_group.values():
+        all_class_counts.update(counts)
+    total_rows = len(rows)
+    target_sizes = {name: total_rows * ratio for name, ratio in SPLIT_RATIOS.items()}
+    target_classes = {
+        split: {label: count * ratio for label, count in all_class_counts.items()}
+        for split, ratio in SPLIT_RATIOS.items()
+    }
+
+    label_group_frequency = Counter(label for counts in classes_by_group.values() for label in counts)
+    best: tuple[float, dict[str, list[str]]] | None = None
+    names = list(SPLIT_RATIOS)
+    # Multiple seeded tie orders improve the approximate stratification while
+    # preserving a deterministic result for the fixed seed.
+    for attempt in range(32):
+        rng = random.Random(seed + attempt)
+        tie_break = {source: rng.random() for source in by_source}
+        ordered = sorted(
+            by_source,
+            key=lambda source: (
+                min(label_group_frequency[label] for label in classes_by_group[source]),
+                -sum(1 / label_group_frequency[label] for label in classes_by_group[source]),
+                -len(by_source[source]),
+                tie_break[source],
+            ),
+        )
+        sizes = {name: 0 for name in names}
+        class_counts = {name: Counter() for name in names}
+        assigned = {name: [] for name in names}
+        for source in ordered:
+            group_size = len(by_source[source])
+            group_classes = classes_by_group[source]
+            choices: list[tuple[float, float, str]] = []
+            for split in names:
+                sizes[split] += group_size
+                class_counts[split].update(group_classes)
+                score = _split_objective(sizes, class_counts, target_sizes, target_classes)
+                sizes[split] -= group_size
+                class_counts[split].subtract(group_classes)
+                # Prefer a less-filled split when projected objectives tie.
+                choices.append((score, sizes[split] / max(target_sizes[split], 1.0), split))
+            _, _, chosen = min(choices)
+            assigned[chosen].append(source)
+            sizes[chosen] += group_size
+            class_counts[chosen].update(group_classes)
+        objective = _split_objective(sizes, class_counts, target_sizes, target_classes)
+        if best is None or objective < best[0]:
+            best = (objective, assigned)
+
+    assert best is not None
+    result = {
+        split: [row for source in best[1][split] for row in by_source[source]]
+        for split in names
+    }
+    return result
+
+
+def _set_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _audit(splits: dict[str, list[dict[str, str]]]) -> dict[str, Any]:
+    names = list(SPLIT_RATIOS)
+    identities = {
+        name: {
+            "source_ids": {row["source_id"] for row in rows},
+            "sample_ids": {row["sample_id"] for row in rows},
+            "normalized_texts": {normalize_for_leakage(row["text"]) for row in rows if normalize_for_leakage(row["text"])},
+        }
+        for name, rows in splits.items()
+    }
+    overlaps: dict[str, dict[str, int]] = {}
+    for field in ("source_ids", "sample_ids", "normalized_texts"):
+        overlaps[field] = {}
+        for i, left in enumerate(names):
+            for right in names[i + 1:]:
+                overlaps[field][f"{left}_{right}"] = len(identities[left][field] & identities[right][field])
+    class_counts = {name: dict(Counter(row["label"] for row in rows)) for name, rows in splits.items()}
+    all_classes = sorted(set().union(*(set(v) for v in class_counts.values())))
+    per_split_classes = {name: sorted(class_counts[name]) for name in names}
+    class_coverage = {
+        "total_classes": len(all_classes),
+        "classes_per_split": {name: len(per_split_classes[name]) for name in names},
+        "absent_from_train": sorted(set(all_classes) - set(class_counts["train"])),
+        "absent_from_validation": sorted(set(all_classes) - set(class_counts["val"])),
+        "absent_from_test": sorted(set(all_classes) - set(class_counts["test"])),
+        "single_occurrence_in_full_pool": sorted(label for label in all_classes if sum(class_counts[s].get(label, 0) for s in names) == 1),
+    }
+    return {
+        "split_sizes": {name: len(splits[name]) for name in names},
+        "unique_source_ids_per_split": {name: len(identities[name]["source_ids"]) for name in names},
+        "class_counts_per_split": class_counts,
+        "class_coverage": class_coverage,
+        "overlap_counts": overlaps,
+    }
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', type=Path, required=True, help='Input annotations CSV')
-    parser.add_argument('--output-dir', type=Path, required=True, help='Output directory for splits')
-    parser.add_argument('--holdout', type=Path, help='Optional holdout CSV to exclude')
+    parser.add_argument("--input", type=Path, default=Path("ml/data/annotated/ocr_ingredients.csv"))
+    parser.add_argument("--output-dir", type=Path, default=Path("ml/data/splits"))
+    parser.add_argument("--holdout-output", type=Path, default=Path("ml/data/test/ocr_ingredients.csv"))
+    parser.add_argument("--holdout-backup", type=Path, default=DEFAULT_BACKUP)
+    parser.add_argument("--seed", type=int, default=RANDOM_SEED)
     args = parser.parse_args()
 
-    random.seed(RANDOM_SEED)
+    fields, all_rows = read_csv(args.input)
+    eligible, excluded = filter_reviewed(all_rows)
+    if not eligible:
+        raise ValueError("No reviewed rows with labels were found")
+    splits = stratified_group_split(eligible, args.seed)
+    audit = _audit(splits)
+    required_zero = ("source_ids", "sample_ids")
+    if any(audit["overlap_counts"][field][pair] for field in required_zero for pair in audit["overlap_counts"][field]):
+        raise AssertionError("Source or sample ID leakage detected; refusing to write splits")
+    if any(not splits[name] for name in SPLIT_RATIOS):
+        raise ValueError("At least one split is empty")
 
-    # Load data
-    rows = load_annotations(args.input)
-    print(f"Loaded {len(rows)} annotations from {args.input}")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for name, rows in splits.items():
+        write_csv(args.output_dir / f"{name}.csv", rows, fields)
 
-    # Load holdout if provided
-    holdout_sample_ids = set()
-    if args.holdout and args.holdout.exists():
-        holdout_rows = load_annotations(args.holdout)
-        holdout_sample_ids = {r["sample_id"] for r in holdout_rows}
-        print(f"Excluding {len(holdout_sample_ids)} holdout sample IDs")
+    # Preserve the old holdout only if this destination has not been used for a backup.
+    if args.holdout_output.exists():
+        if args.holdout_backup.exists():
+            raise FileExistsError(f"Refusing to replace existing backup: {args.holdout_backup}")
+        args.holdout_backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(args.holdout_output, args.holdout_backup)
+    write_csv(args.holdout_output, splits["test"], fields)
 
-    # Filter out holdout
-    training_rows = [r for r in rows if r["sample_id"] not in holdout_sample_ids]
-    print(f"Training pool: {len(training_rows)} rows")
-
-    # Group by source_id (product-level grouping)
-    by_source = defaultdict(list)
-    for row in training_rows:
-        by_source[row["source_id"]].append(row)
-
-    source_ids = list(by_source.keys())
-    print(f"Unique source_ids (products): {len(source_ids)}")
-
-    # Stratify by label distribution across source_ids
-    # For each source_id, determine its dominant label
-    source_labels = {}
-    for sid, srows in by_source.items():
-        label_counts = Counter(r["label"] for r in srows)
-        source_labels[sid] = label_counts.most_common(1)[0][0]
-
-    # Stratified shuffle split on source_ids
-    label_to_sources = defaultdict(list)
-    for sid, label in source_labels.items():
-        label_to_sources[label].append(sid)
-
-    train_sources = []
-    val_sources = []
-    test_sources = []
-
-    for label, sources in label_to_sources.items():
-        random.shuffle(sources)
-        n = len(sources)
-        n_train = max(1, int(n * TRAIN_RATIO))
-        n_val = max(1, int(n * VAL_RATIO)) if n > 1 else 0
-        n_test = n - n_train - n_val
-
-        train_sources.extend(sources[:n_train])
-        val_sources.extend(sources[n_train:n_train + n_val])
-        test_sources.extend(sources[n_train + n_val:])
-
-    # Build split rows
-    train_rows = [r for sid in train_sources for r in by_source[sid]]
-    val_rows = [r for sid in val_sources for r in by_source[sid]]
-    test_rows = [r for sid in test_sources for r in by_source[sid]]
-
-    print(f"\nSplit sizes:")
-    print(f"  Train: {len(train_rows)} rows ({len(train_sources)} source_ids)")
-    print(f"  Val:   {len(val_rows)} rows ({len(val_sources)} source_ids)")
-    print(f"  Test:  {len(test_rows)} rows ({len(test_sources)} source_ids)")
-
-    # Leakage audit
-    def get_ids(rows):
-        return {
-            "source_ids": {r["source_id"] for r in rows},
-            "sample_ids": {r["sample_id"] for r in rows},
-            "normalized_texts": {normalize_for_leakage(r["text"]) for r in rows}
-        }
-
-    train_ids = get_ids(train_rows)
-    val_ids = get_ids(val_rows)
-    test_ids = get_ids(test_rows)
-
-    leakage = {
-        "source_id_overlap": {
-            "train_val": len(train_ids["source_ids"] & val_ids["source_ids"]),
-            "train_test": len(train_ids["source_ids"] & test_ids["source_ids"]),
-            "val_test": len(val_ids["source_ids"] & test_ids["source_ids"]),
-        },
-        "sample_id_overlap": {
-            "train_val": len(train_ids["sample_ids"] & val_ids["sample_ids"]),
-            "train_test": len(train_ids["sample_ids"] & test_ids["sample_ids"]),
-            "val_test": len(val_ids["sample_ids"] & test_ids["sample_ids"]),
-        },
-        "text_overlap": {
-            "train_val": len(train_ids["normalized_texts"] & val_ids["normalized_texts"]),
-            "train_test": len(train_ids["normalized_texts"] & test_ids["normalized_texts"]),
-            "val_test": len(val_ids["normalized_texts"] & test_ids["normalized_texts"]),
-        }
-    }
-
-    # Class distribution per split
-    def class_dist(rows):
-        return dict(Counter(r["label"] for r in rows))
-
-    train_dist = class_dist(train_rows)
-    val_dist = class_dist(val_rows)
-    test_dist = class_dist(test_rows)
-
-    all_labels = set(train_dist) | set(val_dist) | set(test_dist)
-    classes_per_split = {
-        "train": len(train_dist),
-        "val": len(val_dist),
-        "test": len(test_dist),
-        "total": len(all_labels)
-    }
-
-    # Write splits
-    fieldnames = list(rows[0].keys()) if rows else []
-    for name, split_rows in [("train.csv", train_rows), ("val.csv", val_rows), ("test.csv", test_rows)]:
-        write_csv(args.output_dir / name, split_rows, fieldnames)
-        # Add synthetic marker
-        for row in split_rows:
-            row["data_provenance"] = "synthetic_generated"
-
-    # Write audit report
     report = {
-        "pipeline_version": "FoodLence synthetic splits",
-        "random_seed": RANDOM_SEED,
-        "split_ratios": {"train": TRAIN_RATIO, "val": VAL_RATIO, "test": TEST_RATIO},
+        "pipeline_version": "FoodLence real OCR leakage-aware splits",
+        "data_provenance": "human_reviewed_real_ocr_annotations",
         "input_file": str(args.input),
-        "holdout_file": str(args.holdout) if args.holdout else None,
-        "total_input_rows": len(rows),
-        "training_pool_rows": len(training_rows),
-        "unique_source_ids": len(source_ids),
-        "split_sizes": {
-            "train": len(train_rows),
-            "val": len(val_rows),
-            "test": len(test_rows)
-        },
-        "source_ids_per_split": {
-            "train": len(train_sources),
-            "val": len(val_sources),
-            "test": len(test_sources)
-        },
-        "classes_per_split": classes_per_split,
-        "class_distribution": {
-            "train": train_dist,
-            "val": val_dist,
-            "test": test_dist
-        },
-        "leakage_audit": leakage,
-        "data_provenance": "synthetic_generated_not_human_reviewed",
+        "input_sha256": _set_hash(args.input),
+        "holdout_file": str(args.holdout_output),
+        "previous_holdout_backup": str(args.holdout_backup) if args.holdout_backup.exists() else None,
+        "random_seed": args.seed,
+        "split_ratios_target": SPLIT_RATIOS,
+        "split_method": "seeded greedy multi-label stratification with indivisible source_id groups; 32 deterministic tie-order attempts",
+        "total_input_rows": len(all_rows),
+        "eligible_reviewed_rows": len(eligible),
+        "excluded_rows": excluded,
+        "unique_source_ids": len({row["source_id"] for row in eligible}),
+        "split_sizes": audit["split_sizes"],
+        "unique_source_ids_per_split": audit["unique_source_ids_per_split"],
+        "class_counts_per_split": audit["class_counts_per_split"],
+        "class_coverage": audit["class_coverage"],
+        "leakage_audit": audit["overlap_counts"],
         "limitations": [
-            "Source IDs are synthetic (sample_id == source_id), not real product IDs",
-            "Labels assigned programmatically, not human-reviewed",
-            "Crosswalk FL->slug mapped automatically, not human-validated",
-            "Splits only avoid leakage within this synthetic dataset"
-        ]
+            "A source_id is the grouping unit; source groups are indivisible, so row ratios are approximate.",
+            "Many product/source groups contain multiple labels; multi-label distribution is approximate.",
+            "Classes with one or very few reviewed occurrences cannot be represented in every split without leakage or duplication.",
+            "Normalized text overlap is reported but not prohibited because short ingredient phrases naturally recur across products.",
+        ],
     }
+    (args.output_dir / "split_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"split_sizes": report["split_sizes"], "classes_per_split": report["class_coverage"]["classes_per_split"], "leakage_audit": report["leakage_audit"], "class_coverage": report["class_coverage"]}, ensure_ascii=False, indent=2))
 
-    report_path = args.output_dir / "split_report.json"
-    report_path.write_text(json.dumps(report, indent=2))
-    print(f"\nWrote split report to {report_path}")
-
-    # Print summary
-    print(f"\n{'='*50}")
-    print("LEAKAGE AUDIT RESULTS:")
-    print(f"  source_id overlap: train-val={leakage['source_id_overlap']['train_val']}, "
-          f"train-test={leakage['source_id_overlap']['train_test']}, "
-          f"val-test={leakage['source_id_overlap']['val_test']}")
-    print(f"  sample_id overlap: train-val={leakage['sample_id_overlap']['train_val']}, "
-          f"train-test={leakage['sample_id_overlap']['train_test']}, "
-          f"val-test={leakage['sample_id_overlap']['val_test']}")
-    print(f"  text overlap: train-val={leakage['text_overlap']['train_val']}, "
-          f"train-test={leakage['text_overlap']['train_test']}, "
-          f"val-test={leakage['text_overlap']['val_test']}")
-    print(f"\nCLASSES PER SPLIT: {classes_per_split}")
-    print(f"\nAll splits written to {args.output_dir}/")
 
 if __name__ == "__main__":
     main()
