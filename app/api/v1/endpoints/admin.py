@@ -48,11 +48,24 @@ def overview(days: int = Query(7, ge=1, le=30), db: Session = Depends(get_db)):
     """)).mappings().one()
     counts = db.execute(text("""
         SELECT (scanned_at AT TIME ZONE 'UTC')::date AS day, count(*) AS scans,
-               count(*) FILTER (WHERE safety_result = 'safe') AS safe,
-               count(*) FILTER (WHERE safety_result = 'caution') AS caution,
+                count(*) FILTER (WHERE safety_result = 'safe' AND profile_id IS NOT NULL
+                    AND EXISTS (SELECT FROM app.scan_ingredients si WHERE si.scan_id=s.scan_id)
+                    AND NOT EXISTS (SELECT FROM app.scan_ingredients si
+                        WHERE si.scan_id=s.scan_id AND NOT EXISTS (
+                            SELECT FROM app.scan_matches sm
+                            WHERE sm.scan_ingredient_id=si.scan_ingredient_id
+                        ))) AS safe,
+                count(*) FILTER (WHERE safety_result = 'caution' OR
+                    (safety_result = 'safe' AND (profile_id IS NULL OR
+                     NOT EXISTS (SELECT FROM app.scan_ingredients si WHERE si.scan_id=s.scan_id) OR
+                     EXISTS (SELECT FROM app.scan_ingredients si
+                         WHERE si.scan_id=s.scan_id AND NOT EXISTS (
+                             SELECT FROM app.scan_matches sm
+                             WHERE sm.scan_ingredient_id=si.scan_ingredient_id
+                         ))))) AS caution,
                count(*) FILTER (WHERE safety_result = 'unsafe') AS unsafe,
                count(*) FILTER (WHERE is_low_confidence) AS low_confidence
-        FROM app.scans
+        FROM app.scans s
         WHERE status = 'completed' AND scanned_at BETWEEN :start AND :now
         GROUP BY 1
     """), {"start": start, "now": now}).mappings()

@@ -138,9 +138,16 @@ def evaluate_family_matrix(
         .order_by(Profile.is_default.desc(), Profile.created_at.asc())
     ).scalars().all()
 
+    total_segments = db.scalar(
+        text("SELECT count(*) FROM app.scan_ingredients WHERE scan_id=:scan_id"),
+        {"scan_id": scan_id},
+    )
+    unmatched_count = get_scan_unmatched_count(db, scan_id)
     matrix: list[ProfileEvaluationSummary] = []
     for profile in profiles:
         verdict, findings = evaluate_scan_for_profile(db, scan_id, profile.profile_id)
+        if verdict == "safe" and (not total_segments or unmatched_count > 0):
+            verdict = "caution"
         flagged = list(
             dict.fromkeys(
                 f.allergen_name or f.canonical_name
@@ -297,10 +304,11 @@ def analyze_and_save_scan(
     if target_profile is not None:
         verdict, findings = evaluate_scan_for_profile(db, scan.scan_id, target_profile.profile_id)
     else:
-        verdict, findings = "safe", []
+        # Without a selected profile, the scan has no personalized safety basis.
+        verdict, findings = "caution", []
 
     # Fail-safe guardrail: if nothing could be matched at all, never report "safe"
-    if verdict == "safe" and (total_segments == 0 or unmatched_count == total_segments):
+    if verdict == "safe" and (total_segments == 0 or unmatched_count > 0):
         verdict = "caution"
 
     elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))

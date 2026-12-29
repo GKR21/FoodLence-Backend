@@ -248,6 +248,7 @@ def rotate_refresh_token(db: Session, payload: RefreshTokenRequest) -> AuthRespo
         db,
         user,
         device_name=payload.device_name or stored.device_name,
+        admin=user.has_only_role("ADMIN"),
     )
     db.commit()
     return AuthResponse(user=serialize_user(user), tokens=tokens)
@@ -273,7 +274,7 @@ def request_password_reset(db: Session, payload: ForgotPasswordRequest) -> Messa
     _ensure_password_reset_table(db)
 
     user = db.execute(
-        select(User).where(func.lower(User.email) == payload.email.lower())
+        select(User).where(func.lower(User.email) == payload.email.lower()).with_for_update()
     ).scalar_one_or_none()
 
     generic_msg = (
@@ -321,7 +322,7 @@ def reset_password(db: Session, payload: ResetPasswordRequest) -> MessageRespons
     _ensure_password_reset_table(db)
 
     user = db.execute(
-        select(User).where(func.lower(User.email) == payload.email.lower())
+        select(User).where(func.lower(User.email) == payload.email.lower()).with_for_update()
     ).scalar_one_or_none()
 
     if user is None or not user.is_active or not user.has_only_role("USER"):
@@ -337,14 +338,24 @@ def reset_password(db: Session, payload: ResetPasswordRequest) -> MessageRespons
         select(PasswordResetToken)
         .where(
             PasswordResetToken.user_id == user.user_id,
-            PasswordResetToken.code_hash == expected_hash,
             PasswordResetToken.used_at.is_(None),
         )
         .order_by(PasswordResetToken.created_at.desc())
         .limit(1)
+        .with_for_update()
     ).scalar_one_or_none()
 
-    if token is None or token.expires_at <= now:
+    if token is None or token.expires_at <= now or token.attempt_count >= 5:
+        raise BadRequestError(
+            message="Invalid or expired verification code.",
+            code="INVALID_RESET_CODE",
+        )
+
+    if not secrets.compare_digest(token.code_hash, expected_hash):
+        token.attempt_count += 1
+        if token.attempt_count >= 5:
+            token.used_at = now
+        db.commit()
         raise BadRequestError(
             message="Invalid or expired verification code.",
             code="INVALID_RESET_CODE",
@@ -374,6 +385,20 @@ def _verify_google_credentials(
 ) -> tuple[str, str]:
     """Verify Google OAuth id_token or access_token with Google and return (email, name)."""
     allowed_client_ids = set(settings.google_client_ids)
+    if not allowed_client_ids:
+        raise ServiceUnavailableError(
+            message="Google sign-in is not configured.",
+            code="GOOGLE_AUTH_UNAVAILABLE",
+        )
+
+    def verify_audience(data: dict, *, access: bool = False) -> None:
+        aud = str(data.get("issued_to" if access else "aud") or data.get("aud") or "").strip()
+        azp = str(data.get("azp") or "").strip()
+        if aud not in allowed_client_ids or (azp and azp not in allowed_client_ids):
+            raise UnauthorizedError(
+                message="Google sign-in token does not match this application.",
+                code="GOOGLE_CLIENT_MISMATCH",
+            )
 
     try:
         if id_token and id_token.strip():
@@ -389,23 +414,29 @@ def _verify_google_credentials(
                     code="INVALID_GOOGLE_TOKEN",
                 )
             data = resp.json()
-            aud = str(data.get("aud") or "").strip()
-            azp = str(data.get("azp") or "").strip()
-            if allowed_client_ids and aud not in allowed_client_ids and azp not in allowed_client_ids:
+            try:
+                verify_audience(data)
+            except UnauthorizedError:
                 logger.warning(
-                    "Google id_token audience mismatch: aud=%s azp=%s",
-                    aud,
-                    azp,
+                    "Google id_token audience mismatch"
                 )
-                raise UnauthorizedError(
-                    message="Google sign-in token does not match this application.",
-                    code="GOOGLE_CLIENT_MISMATCH",
-                )
+                raise
             email = str(data.get("email") or "").strip().lower()
             email_verified = str(data.get("email_verified") or "").lower() == "true"
             name = str(data.get("name") or "").strip()
         else:
             assert access_token is not None
+            token_info = httpx.get(
+                "https://oauth2.googleapis.com/tokeninfo",
+                params={"access_token": access_token.strip()},
+                timeout=15.0,
+            )
+            if token_info.status_code != 200:
+                raise UnauthorizedError(
+                    message="Google sign-in token is invalid or expired.",
+                    code="INVALID_GOOGLE_TOKEN",
+                )
+            verify_audience(token_info.json(), access=True)
             resp = httpx.get(
                 "https://www.googleapis.com/oauth2/v3/userinfo",
                 headers={"Authorization": f"Bearer {access_token.strip()}"},
@@ -468,6 +499,11 @@ def authenticate_with_google(db: Session, payload: GoogleAuthRequest) -> AuthRes
         return AuthResponse(user=serialize_user(user), tokens=tokens)
 
     # First-time Google user: provision account, default USER role, and default profile
+    if not payload.disclaimer_accepted:
+        raise BadRequestError(
+            message="Accept the disclaimer before creating an account.",
+            code="DISCLAIMER_REQUIRED",
+        )
     user = User(
         email=email,
         password_hash=hash_password(secrets.token_urlsafe(32)),

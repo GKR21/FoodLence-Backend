@@ -14,7 +14,6 @@ class RegisterRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=72)
     display_name: str = Field(..., min_length=1, max_length=150)
     disclaimer_accepted: bool = Field(
-        default=True,
         description="Medical liability disclaimer acceptance (Proposal Sec 10.4).",
     )
     device_name: str | None = Field(default=None, max_length=100)
@@ -34,6 +33,20 @@ class RegisterRequest(BaseModel):
         if not cleaned:
             raise ValueError("Display name cannot be blank.")
         return cleaned
+
+    @field_validator("disclaimer_accepted")
+    @classmethod
+    def require_disclaimer_acceptance(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("Accept the disclaimer before creating an account.")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must not exceed 72 UTF-8 bytes.")
+        return value
 
 
 class LoginRequest(BaseModel):
@@ -121,6 +134,13 @@ class ResetPasswordRequest(BaseModel):
             raise ValueError("Verification code must be a 6-digit number.")
         return cleaned
 
+    @field_validator("new_password")
+    @classmethod
+    def password_fits_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must not exceed 72 UTF-8 bytes.")
+        return value
+
 
 class MessageResponse(BaseModel):
     message: str
@@ -129,7 +149,7 @@ class MessageResponse(BaseModel):
 class GoogleAuthRequest(BaseModel):
     id_token: str | None = Field(default=None, max_length=4096)
     access_token: str | None = Field(default=None, max_length=4096)
-    disclaimer_accepted: bool = Field(default=True)
+    disclaimer_accepted: bool = Field(default=False)
     device_name: str | None = Field(default=None, max_length=100)
 
     @model_validator(mode="after")

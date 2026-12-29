@@ -84,6 +84,9 @@ def list_scan_history(
         preview = (s.raw_ocr_text or "").replace("\n", " ").strip()
         if len(preview) > 140:
             preview = preview[:137] + "..."
+        verdict = s.safety_result or "caution"
+        if verdict == "safe" and (s.profile_id is None or ing_count == 0 or unmatched > 0):
+            verdict = "caution"
 
         items.append(
             ScanHistoryItem(
@@ -92,7 +95,7 @@ def list_scan_history(
                 profile_name=profile_names.get(s.profile_id) if s.profile_id else None,
                 product_name=s.product_name or "Scanned Product",
                 raw_ocr_text_preview=preview,
-                safety_result=s.safety_result or "caution",
+                safety_result=verdict,
                 is_low_confidence=s.is_low_confidence,
                 ocr_engine=s.ocr_engine,
                 processing_ms=s.processing_ms,
@@ -151,10 +154,10 @@ def get_scan_detail(
     if target_profile is not None:
         verdict, findings = evaluate_scan_for_profile(db, scan.scan_id, target_profile.profile_id)
     else:
-        verdict, findings = (scan.safety_result or "caution"), []
+        verdict, findings = "caution", []
 
     unmatched_count = get_scan_unmatched_count(db, scan.scan_id)
-    if verdict == "safe" and (len(scan.ingredients) == 0 or unmatched_count == len(scan.ingredients)):
+    if verdict == "safe" and (len(scan.ingredients) == 0 or unmatched_count > 0):
         verdict = "caution"
 
     breakdowns, unmatched_names = build_ingredient_breakdowns(db, scan.ingredients, findings)
@@ -193,7 +196,7 @@ def re_evaluate_scan(
 
     verdict, findings = evaluate_scan_for_profile(db, scan.scan_id, profile.profile_id)
     unmatched_count = get_scan_unmatched_count(db, scan.scan_id)
-    if verdict == "safe" and (len(scan.ingredients) == 0 or unmatched_count == len(scan.ingredients)):
+    if verdict == "safe" and (len(scan.ingredients) == 0 or unmatched_count > 0):
         verdict = "caution"
 
     return ReEvaluateResponse(
@@ -219,10 +222,25 @@ def get_history_stats(db: Session, user_id: uuid.UUID) -> HistoryStatsResponse:
         text(
             """
             SELECT count(*)::int AS total,
-                   count(*) FILTER (WHERE safety_result = 'safe')::int AS safe_count,
-                   count(*) FILTER (WHERE safety_result = 'caution')::int AS caution_count,
+                   count(*) FILTER (WHERE safety_result = 'safe' AND profile_id IS NOT NULL
+                       AND EXISTS (SELECT FROM app.scan_ingredients si WHERE si.scan_id=s.scan_id)
+                       AND NOT EXISTS (
+                           SELECT FROM app.scan_ingredients si
+                           WHERE si.scan_id=s.scan_id AND NOT EXISTS (
+                               SELECT FROM app.scan_matches sm
+                               WHERE sm.scan_ingredient_id=si.scan_ingredient_id
+                           )
+                       ))::int AS safe_count,
+                   count(*) FILTER (WHERE safety_result = 'caution' OR
+                       (safety_result = 'safe' AND (profile_id IS NULL OR
+                        NOT EXISTS (SELECT FROM app.scan_ingredients si WHERE si.scan_id=s.scan_id) OR
+                        EXISTS (SELECT FROM app.scan_ingredients si
+                                WHERE si.scan_id=s.scan_id AND NOT EXISTS (
+                                    SELECT FROM app.scan_matches sm
+                                    WHERE sm.scan_ingredient_id=si.scan_ingredient_id
+                                )))))::int AS caution_count,
                    count(*) FILTER (WHERE safety_result = 'unsafe')::int AS unsafe_count
-              FROM app.scans
+              FROM app.scans s
              WHERE user_id = :user_id
             """
         ),

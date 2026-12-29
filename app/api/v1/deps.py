@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+import ipaddress
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -28,10 +29,32 @@ analyze_rate_limiter = SlidingWindowRateLimiter(
 
 
 def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    trusted_networks = [
+        ipaddress.ip_network(network.strip(), strict=False)
+        for network in settings.TRUSTED_PROXY_IPS.split(",")
+        if network.strip()
+    ]
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+        trusted = any(peer_ip in network for network in trusted_networks)
+    except ValueError:
+        trusted = False
     forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    if not trusted or not forwarded:
+        return peer
+
+    # Proxies append addresses to X-Forwarded-For. Walk from the proxy side and
+    # use the first untrusted hop, ignoring any client-supplied left-hand values.
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            hop_ip = ipaddress.ip_address(hop)
+        except ValueError:
+            continue
+        if not any(hop_ip in network for network in trusted_networks):
+            return str(hop_ip)
+    return peer
 
 
 def rate_limit_auth(request: Request) -> None:

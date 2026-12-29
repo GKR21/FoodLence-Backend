@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import secrets
 from functools import lru_cache
 from typing import Any
@@ -49,6 +50,7 @@ class Settings(BaseSettings):
         ]
     )
     BACKEND_CORS_ORIGIN_REGEX: str | None = r"^http://(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$"
+    TRUSTED_PROXY_IPS: str = ""
 
     # Analyzer / ML boundary
     ML_ENABLED: bool = True
@@ -84,6 +86,14 @@ class Settings(BaseSettings):
         if isinstance(value, list):
             return [str(origin).strip() for origin in value if str(origin).strip()]
         return []
+
+    @field_validator("TRUSTED_PROXY_IPS")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, value: str) -> str:
+        for network in value.split(","):
+            if network.strip():
+                ipaddress.ip_network(network.strip(), strict=False)
+        return value
 
     @field_validator("ENVIRONMENT")
     @classmethod
